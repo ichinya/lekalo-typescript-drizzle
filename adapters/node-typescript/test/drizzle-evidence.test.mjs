@@ -242,13 +242,44 @@ test("postgres: relations export endpoints, cardinality evidence, and honest lim
     assert.ok(one, "one relation extracted");
     assert.deepEqual(one.fields.map((f) => f.column), ["authorId"]);
     assert.deepEqual(one.references.map((r) => r.column), ["id"]);
-    // The referenced id column is a primary key, so the uniqueness
-    // evidence exists and the one-to-one cardinality is provable here.
-    assert.equal(one.cardinality, "one-to-one");
-    assert.ok(!one.limitations.includes("uniqueness-unproven"));
+    // Many posts may share a single user even though users.id is unique.
+    assert.equal(one.cardinality, "one-to-many-or-one-to-one");
+    assert.ok(one.limitations.includes("uniqueness-unproven"));
     // Spans resolve.
     const source = readFileSync(join(fx.project, "src/relations.ts"), "utf8").split("\n");
     assert.ok(source[one.span.start.line - 1].includes("author"));
+  } finally {
+    dispose(fx.root);
+  }
+});
+
+test("postgres: resolve spreads in order and require a unique source key for one-to-one", async () => {
+  const fx = await scanDrizzleFixture("pg-spread", "postgres", { ownerInputs: false });
+  try {
+    const schema = join(fx.project, "src/schema.ts");
+    const original = readFileSync(schema, "utf8");
+    const expanded = original.replace('index("posts_author_idx").on(t.authorId, t.slug)',
+      'uniqueIndex("posts_author_idx").on(t.authorId)') + `
+const shared = { title: text("old"), flag: boolean("visible") };
+export const history = pgTable("history", { ...shared, title: text("title").notNull() });
+declare function dynamicColumns(): Record<string, unknown>;
+export const dynamic = pgTable("dynamic", { ...dynamicColumns(), id: integer("id") });
+`;
+    writeFileSync(schema, expanded);
+    const data = fx.rescan().index.drizzle;
+    const history = data.tables.find((t) => t.physicalName === "history");
+    assert.deepEqual(history.columns.map((c) => c.physicalName).sort(), ["title", "visible"]);
+    assert.equal(history.completeness, "complete");
+    const dynamic = data.tables.find((t) => t.physicalName === "dynamic");
+    assert.equal(dynamic.completeness, "partial");
+    assert.ok(dynamic.limitations.includes("columns-object-unknown"));
+    assert.equal(data.completeness.sections.tables, "partial");
+    const author = data.relations.find((r) => r.name === "author");
+    assert.equal(author.cardinality, "one-to-one");
+    assert.ok(!author.limitations.includes("uniqueness-unproven"));
+    writeFileSync(schema, expanded.replace(".on(t.authorId)", ".on(t.authorId).where(sql`true`)"));
+    const partial = fx.rescan().index.drizzle.relations.find((r) => r.name === "author");
+    assert.ok(partial.limitations.includes("uniqueness-unproven"));
   } finally {
     dispose(fx.root);
   }
