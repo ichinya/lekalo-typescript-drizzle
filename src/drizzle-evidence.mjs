@@ -1241,6 +1241,55 @@ function columnsObjectOf(ts, node) {
   return null;
 }
 
+// Apply object keys in source order. A spread can replace any earlier key,
+// so an unknown map invalidates that prefix. Bound the total expansion even
+// when many spreads refer to the same local object.
+function columnProperties(context, sourceFile, object, row) {
+  const { ts, checker } = context;
+  const properties = new Map();
+  let budget = MAX_COLUMNS * 2;
+  const unknown = (property) => {
+    properties.clear();
+    context.limit("constraint-shape-unknown", row.module, lineOf(sourceFile, property), "columns-object");
+    if (!row.limitations.includes("columns-object-unknown")) row.limitations.push("columns-object-unknown");
+    row.completeness = "partial";
+  };
+  const visit = (node, depth) => {
+    for (const property of node.properties) {
+      if (--budget < 0) {
+        unknown(property);
+        return;
+      }
+      if (property.kind === ts.SyntaxKind.SpreadAssignment) {
+        let value = property.expression;
+        if (value.kind === ts.SyntaxKind.Identifier) {
+          const declaration = variableDeclarationOf(checker.getSymbolAtLocation(value));
+          if (declaration?.kind === ts.SyntaxKind.VariableDeclaration
+            && declaration.getSourceFile() === sourceFile
+            && declaration.parent?.kind === ts.SyntaxKind.VariableDeclarationList
+            && (declaration.parent.flags & ts.NodeFlags.Const)
+            && declaration.end < property.getStart(sourceFile)) {
+            value = declaration.initializer;
+          }
+        }
+        if (depth < 8 && value?.kind === ts.SyntaxKind.ObjectLiteralExpression) visit(value, depth + 1);
+        else unknown(property);
+        continue;
+      }
+      if (property.kind !== ts.SyntaxKind.PropertyAssignment
+        && property.kind !== ts.SyntaxKind.ShorthandPropertyAssignment) {
+        unknown(property);
+        continue;
+      }
+      const name = property.name?.text;
+      if (typeof name !== "string" || !name) unknown(property);
+      else properties.set(name, property);
+    }
+  };
+  visit(object, 0);
+  return properties;
+}
+
 /**
  * The extra-config array (or deprecated object) of the third table
  * constructor argument.
@@ -1494,19 +1543,14 @@ function extractTable(context, sourceFile, node, exportName, probe = null) {
   const columnsNode = columnsObjectOf(ts, node.arguments?.[1]);
   if (columnsNode !== null) {
     const columnOverflow = { hit: false };
-    for (const property of columnsNode.properties) {
-      if (property.kind !== ts.SyntaxKind.PropertyAssignment
-        && property.kind !== ts.SyntaxKind.ShorthandPropertyAssignment) {
-        continue;
-      }
-      const tsName = property.name?.getText();
-      if (typeof tsName !== "string" || tsName.length === 0) continue;
+    for (const [tsName, property] of columnProperties(context, sourceFile, columnsNode, row)) {
       const initializer = property.kind === ts.SyntaxKind.PropertyAssignment
         ? property.initializer
         : property.name;
       if (initializer === undefined || initializer.kind !== ts.SyntaxKind.CallExpression) {
         context.limit("column-type-unknown", modulePath, lineOf(sourceFile, property), tsName);
         row.limitations.push("column-type-unknown");
+        row.completeness = "partial";
         continue;
       }
       const column = extractColumnChain(context, sourceFile, tsName, initializer, dialect);
@@ -1646,11 +1690,12 @@ function extractConstraint(context, sourceFile, node, tableRow) {
     context.limit("raw-sql", tableRow.module, lineOf(sourceFile, node), constraintName ?? "check");
     limitations.push("raw-sql");
   }
-  if (members.length === 0 && kind !== "check") {
+  const expectedMembers = onCall?.node.arguments?.length ?? objectColumns?.elements?.length;
+  if (kind !== "check" && (members.length === 0 || members.length !== expectedMembers)) {
     context.limit("constraint-member-unresolved", tableRow.module, lineOf(sourceFile, node), kind);
     limitations.push("constraint-member-unresolved");
   }
-  if (kind === "index" && whereCall !== undefined) {
+  if ((kind === "index" || kind === "unique-index") && whereCall !== undefined) {
     limitations.push("constraint-predicate-index");
   }
   return {
@@ -1678,7 +1723,7 @@ function constraintMemberOf(context, node, tableRow) {
   const column = tableRow.columns.find((candidate) => candidate.tsName === tsName);
   return {
     physicalName: column ? column.physicalName : tsName,
-    resolved: column !== null,
+    resolved: column !== undefined,
   };
 }
 
@@ -1757,6 +1802,7 @@ function extractRelations(context, sourceFile, node, probe = null) {
     const fields = [];
     const references = [];
     let relationNameExplicit = null;
+    let joinResolved = true;
     if (config !== undefined && config.kind === ts.SyntaxKind.ObjectLiteralExpression) {
       const fieldsNode = propertyNode(context, config, "fields");
       const referencesNode = propertyNode(context, config, "references");
@@ -1770,8 +1816,12 @@ function extractRelations(context, sourceFile, node, probe = null) {
         for (const element of arrayNode.elements) {
           let accessor = element;
           if (element.kind === ts.SyntaxKind.ArrowFunction) accessor = element.body;
-          if (accessor?.kind !== ts.SyntaxKind.PropertyAccessExpression) continue;
+          if (accessor?.kind !== ts.SyntaxKind.PropertyAccessExpression) {
+            joinResolved = false;
+            continue;
+          }
           const ownerRow = context.tableForNodeIdentifier(accessor.expression);
+          if (!ownerRow || ownerRow !== (sink === fields ? sourceTableRow : targetRow)) joinResolved = false;
           sink.push({
             table: ownerRow ? ownerRow.exportName : null,
             column: accessor.name.getText(),
@@ -1790,13 +1840,13 @@ function extractRelations(context, sourceFile, node, probe = null) {
       cardinality = "one-to-many";
       limitations.push("cardinality-unproven");
     } else {
-      // `one` is a proven one-to-one only with a uniqueness fact (a
-      // unique column or unique single-member index behind the pair);
-      // otherwise the database-level cardinality stays unproven.
-      const joinUnique = relationJoinUnique(sourceTableRow, targetRow, fields, references);
+      // A target PK only proves which row each source row points at.
+      // Multiple source rows may still point at that same target.
+      joinResolved &&= fields.length > 0 && fields.length === references.length;
+      const joinUnique = joinResolved && hasUniqueKey(sourceTableRow, fields) && hasUniqueKey(targetRow, references);
       cardinality = joinUnique ? "one-to-one" : "one-to-many-or-one-to-one";
       if (!joinUnique) limitations.push("uniqueness-unproven");
-      if (fields.length === 0 || references.length === 0) limitations.push("relation-fields-unresolved");
+      if (!joinResolved) limitations.push("relation-fields-unresolved");
     }
     limitations.push("relation-policy-missing");
     rows.push({
@@ -1834,36 +1884,17 @@ function extractRelations(context, sourceFile, node, probe = null) {
   return rows;
 }
 
-/**
- * Whether a `one` relation has database-level uniqueness evidence: one
- * side's fields line up with a unique column or single-member unique
- * index. Application-level `one` alone never proves it.
- */
-function relationJoinUnique(sourceRow, targetRow, fields, references) {
-  if (sourceRow === null || targetRow === null) return false;
-  const uniqueColumns = new Set();
-  for (const column of sourceRow.columns) {
-    if (column.unique || column.primaryKey) uniqueColumns.add(column.tsName);
-  }
-  for (const constraint of sourceRow.constraints) {
-    if ((constraint.kind === "unique-index" || constraint.kind === "unique")
-      && constraint.members.length === 1) {
-      uniqueColumns.add(constraint.members[0]);
-    }
-  }
-  if (fields.length === 1 && uniqueColumns.has(fields[0].column)) return true;
-  const targetUnique = new Set();
-  for (const column of targetRow.columns) {
-    if (column.unique || column.primaryKey) targetUnique.add(column.tsName);
-  }
-  for (const constraint of targetRow.constraints) {
-    if ((constraint.kind === "unique-index" || constraint.kind === "unique")
-      && constraint.members.length === 1) {
-      targetUnique.add(constraint.members[0]);
-    }
-  }
-  if (references.length === 1 && targetUnique.has(references[0].column)) return true;
-  return false;
+// Index members use physical names while relation expressions use TS names.
+// A partial index cannot establish uniqueness for every row in the table.
+function hasUniqueKey(table, fields) {
+  if (!table || table.completeness !== "complete") return false;
+  const columns = fields.map((field) => table.columns.find((c) => c.tsName === field.column));
+  if (columns.some((column) => !column)) return false;
+  if (columns.some((column) => column.unique || column.primaryKey)) return true;
+  const names = new Set(columns.map((column) => column.physicalName));
+  return table.constraints.some((key) => (key.unique || key.kind === "primary-key")
+    && key.limitations.length === 0 && key.members.length > 0
+    && key.membersResolved.every(Boolean) && key.members.every((name) => names.has(name)));
 }
 
 // ---------------------------------------------------------------------------
